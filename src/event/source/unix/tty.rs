@@ -9,7 +9,7 @@ use signal_hook::low_level::pipe;
 
 use crate::event::timeout::PollTimeout;
 use crate::event::Event;
-use filedescriptor::{poll, pollfd, POLLIN};
+use filedescriptor::{poll, pollfd, POLLERR, POLLHUP, POLLIN};
 
 #[cfg(feature = "event-stream")]
 use crate::event::sys::Waker;
@@ -145,9 +145,11 @@ impl EventSource for UnixInternalEventSource {
                 Ok(_) => (),
             };
             if fds[0].revents & POLLIN != 0 {
+                let mut received = false;
                 loop {
                     let read_count = read_complete(&self.tty, &mut self.tty_buffer)?;
                     if read_count > 0 {
+                        received = true;
                         self.parser.advance(
                             &self.tty_buffer[..read_count],
                             read_count == TTY_BUFFER_SIZE,
@@ -159,9 +161,26 @@ impl EventSource for UnixInternalEventSource {
                     }
 
                     if read_count == 0 {
+                        // POLLIN with nothing to read means the tty reached
+                        // EOF (e.g. the pty's master side closed). Surface it
+                        // rather than re-polling: the fd stays readable, so
+                        // every poll wakes immediately and the wait becomes a
+                        // busy loop that never reports the hangup.
+                        if !received {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "tty reached EOF",
+                            ));
+                        }
                         break;
                     }
                 }
+            } else if fds[0].revents & (POLLHUP | POLLERR) != 0 {
+                // Hangup/error without readable data: same fate as EOF above.
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "tty hung up",
+                ));
             }
             if fds[1].revents & POLLIN != 0 {
                 #[cfg(feature = "libc")]

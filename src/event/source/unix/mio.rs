@@ -101,6 +101,17 @@ impl EventSource for UnixInternalEventSource {
                                             &self.tty_buffer[..read_count],
                                             read_count == TTY_BUFFER_SIZE,
                                         );
+                                    } else {
+                                        // EOF: the tty is gone (e.g. the pty's
+                                        // master side closed). Surface it
+                                        // rather than re-reading forever: the
+                                        // fd stays readable, so retrying spins
+                                        // without ever reaching the timeout
+                                        // check below.
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::UnexpectedEof,
+                                            "tty reached EOF",
+                                        ));
                                     }
                                 }
                                 Err(e) => {
@@ -112,6 +123,10 @@ impl EventSource for UnixInternalEventSource {
                                     else if e.kind() == io::ErrorKind::Interrupted {
                                         continue;
                                     }
+                                    // Any other error (e.g. EIO from a
+                                    // hung-up pty) is terminal for this fd;
+                                    // swallowing it would busy-loop.
+                                    return Err(e);
                                 }
                             };
 
